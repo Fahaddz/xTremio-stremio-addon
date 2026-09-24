@@ -14,6 +14,14 @@ services:
       PORT: 3000
       HOST: 0.0.0.0
 
+      # Uncomment if your Xtream panel is on a private/LAN address; outbound
+      # calls to private addresses are refused by default.
+      # ALLOW_PRIVATE_NETWORKS: "true"
+
+      # Encrypts install links. Generate with: openssl rand -hex 32
+      # Keep it stable; changing it breaks existing links.
+      # CONFIG_SECRET: ""
+
       # Large Xtream libraries can take longer than the default 15 seconds to
       # download. Metadata keeps the shorter timeout; catalog lists get more
       # time because an empty result is not useful to Stremio.

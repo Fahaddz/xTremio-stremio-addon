@@ -1,6 +1,10 @@
+const crypto = require('node:crypto');
+const dns = require('node:dns').promises;
+const net = require('node:net');
 const express = require('express');
 
 const app = express();
+app.disable('x-powered-by');
 app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -106,14 +110,14 @@ function buildSearchCatalogs(settings) {
             type: settings.moviesCategoryName,
             id: 'xtremio_search_movies',
             name: 'Search Movies',
-            extra: [{ name: 'search', isRequired: true }],
+            extra: [{ name: 'search', isRequired: true }, { name: 'skip' }],
             searchProperties: ['name']
         },
         {
             type: settings.seriesCategoryName,
             id: 'xtremio_search_series',
             name: 'Search Series',
-            extra: [{ name: 'search', isRequired: true }],
+            extra: [{ name: 'search', isRequired: true }, { name: 'skip' }],
             searchProperties: ['name']
         }
     ];
@@ -122,7 +126,7 @@ function buildSearchCatalogs(settings) {
             type: settings.liveCategoryName,
             id: 'xtremio_search_live',
             name: 'Search Live TV',
-            extra: [{ name: 'search', isRequired: true }],
+            extra: [{ name: 'search', isRequired: true }, { name: 'skip' }],
             searchProperties: ['name']
         });
     }
@@ -139,22 +143,128 @@ function escapeHtml(str) {
     return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
 }
 
+function withCacheHints(res, cacheMaxAge, staleRevalidate) {
+    const directives = ['private', `max-age=${cacheMaxAge}`];
+    if (staleRevalidate) directives.push(`stale-while-revalidate=${staleRevalidate}`);
+    res.set('Cache-Control', directives.join(', '));
+    return staleRevalidate === undefined ? { cacheMaxAge } : { cacheMaxAge, staleRevalidate };
+}
+
+const CONFIG_TOKEN_VERSION = 'e1';
+const CONFIG_SECRET_MIN_BYTES = 32;
+const RAW_CONFIG_SECRET = process.env.CONFIG_SECRET || process.env.XTREMIO_CONFIG_SECRET || '';
+const RAW_CONFIG_SECRET_PREVIOUS = process.env.CONFIG_SECRET_PREVIOUS || '';
+const SCRYPT_PARAMS = { N: 32768, r: 8, p: 1, maxmem: 96 * 1024 * 1024 };
+const GCM_IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+const CONFIG_MAC_BYTES = 32;
+
+function deriveConfigKeys(secret) {
+    const material = Buffer.from(String(secret), 'utf8');
+    return {
+        enc: crypto.scryptSync(material, `xtremio-config-enc-${CONFIG_TOKEN_VERSION}`, 32, SCRYPT_PARAMS),
+        mac: crypto.scryptSync(material, `xtremio-config-mac-${CONFIG_TOKEN_VERSION}`, 32, SCRYPT_PARAMS)
+    };
+}
+
+const CONFIG_KEYS = RAW_CONFIG_SECRET ? deriveConfigKeys(RAW_CONFIG_SECRET) : null;
+const PREVIOUS_CONFIG_KEYS = RAW_CONFIG_SECRET_PREVIOUS && RAW_CONFIG_SECRET_PREVIOUS !== RAW_CONFIG_SECRET
+    ? deriveConfigKeys(RAW_CONFIG_SECRET_PREVIOUS)
+    : null;
+
+if (!RAW_CONFIG_SECRET) {
+    console.warn('[security] CONFIG_SECRET is not set; install links stay unencrypted and anyone who sees one can read the provider password.');
+} else if (Buffer.byteLength(RAW_CONFIG_SECRET, 'utf8') < CONFIG_SECRET_MIN_BYTES) {
+    console.warn(`[security] CONFIG_SECRET is shorter than ${CONFIG_SECRET_MIN_BYTES} bytes; a leaked install link can be brute-forced offline.`);
+}
+if (RAW_CONFIG_SECRET_PREVIOUS && !PREVIOUS_CONFIG_KEYS) {
+    console.warn('[security] CONFIG_SECRET_PREVIOUS is the same as CONFIG_SECRET, so it has no effect.');
+}
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+function decodeTokenPart(part, bytes) {
+    if (typeof part !== 'string' || !BASE64URL_RE.test(part)) return null;
+    const buf = Buffer.from(part, 'base64url');
+    if (bytes === undefined) return buf.length ? buf : null;
+    return buf.length === bytes ? buf : null;
+}
+
+function signConfigBody(body, key) {
+    return crypto.createHmac('sha256', key).update(body).digest('base64url');
+}
+
+function timingSafeEqualString(a, b) {
+    const ab = Buffer.from(a);
+    const bb = Buffer.from(b);
+    return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+function validConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return null;
+    if (typeof cfg.serverUrl !== 'string' || typeof cfg.username !== 'string' || typeof cfg.password !== 'string') return null;
+    if (!cfg.serverUrl || !cfg.username || !cfg.password) return null;
+    return cfg;
+}
+
 function encodeConfig(cfg, settings = getSettings(cfg)) {
-    return Buffer.from(JSON.stringify({
+    const payload = JSON.stringify({
         serverUrl: cfg.serverUrl,
         username: cfg.username,
         password: cfg.password,
         settings: getSettings(settings)
-    })).toString('base64url');
+    });
+
+    if (!CONFIG_KEYS) return Buffer.from(payload).toString('base64url');
+
+    const iv = crypto.randomBytes(GCM_IV_BYTES);
+    const cipher = crypto.createCipheriv('aes-256-gcm', CONFIG_KEYS.enc, iv);
+    const ciphertext = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const body = [
+        CONFIG_TOKEN_VERSION,
+        iv.toString('base64url'),
+        tag.toString('base64url'),
+        ciphertext.toString('base64url')
+    ].join('.');
+    return `${body}.${signConfigBody(body, CONFIG_KEYS.mac)}`;
 }
 
 function decodeConfig(encoded) {
-    if (!encoded) return null;
+    if (!encoded || typeof encoded !== 'string' || encoded.length > 4096) return null;
+
+    if (!encoded.includes('.')) {
+        try {
+            return validConfig(JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')));
+        } catch {
+            return null;
+        }
+    }
+
     try {
-        const cfg = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-        if (!cfg || typeof cfg !== 'object') return null;
-        if (!cfg.serverUrl || !cfg.username || !cfg.password) return null;
-        return cfg;
+        const parts = encoded.split('.');
+        if (parts.length !== 5) return null;
+        const [version, ivPart, tagPart, ciphertextPart, macPart] = parts;
+        if (version !== CONFIG_TOKEN_VERSION) return null;
+
+        const iv = decodeTokenPart(ivPart, GCM_IV_BYTES);
+        const tag = decodeTokenPart(tagPart, GCM_TAG_BYTES);
+        const ciphertext = decodeTokenPart(ciphertextPart);
+        const mac = decodeTokenPart(macPart, CONFIG_MAC_BYTES);
+        if (!iv || !tag || !ciphertext || !mac) return null;
+
+        const body = [version, ivPart, tagPart, ciphertextPart].join('.');
+        const keys = CONFIG_KEYS && timingSafeEqualString(signConfigBody(body, CONFIG_KEYS.mac), macPart)
+            ? CONFIG_KEYS
+            : (PREVIOUS_CONFIG_KEYS && timingSafeEqualString(signConfigBody(body, PREVIOUS_CONFIG_KEYS.mac), macPart)
+                ? PREVIOUS_CONFIG_KEYS
+                : null);
+        if (!keys) return null;
+
+        const decipher = crypto.createDecipheriv('aes-256-gcm', keys.enc, iv, { authTagLength: GCM_TAG_BYTES });
+        decipher.setAuthTag(tag);
+        const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+        return validConfig(JSON.parse(plaintext));
     } catch {
         return null;
     }
@@ -171,6 +281,10 @@ async function getManifest(baseUrl = `http://localhost:${PORT}`, cfg = null) {
             const seriesGenres = [...new Set(cats.series.map(c => safeGenreName(c.category_name)).filter(Boolean))];
             const liveGenres = [...new Set(cats.live.map(c => safeGenreName(c.category_name)).filter(Boolean))];
 
+            const genreExtra = (genres) => genres.length
+                ? [{ name: 'genre', options: genres, isRequired: true }, { name: 'skip' }]
+                : [{ name: 'skip' }];
+
             // Search catalogs first: their results lead Stremio's search page.
             catalogs.push(...buildSearchCatalogs(settings));
 
@@ -179,64 +293,43 @@ async function getManifest(baseUrl = `http://localhost:${PORT}`, cfg = null) {
                     type: settings.liveCategoryName,
                     id: 'xtremio_live',
                     name: settings.liveCategoryName,
-                    extra: [
-                        { name: 'genre', options: liveGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(liveGenres)
                 },
                 {
                     type: settings.moviesCategoryName,
                     id: 'xtremio_movies_popular',
                     name: 'Popular',
-                    extra: [
-                        { name: 'genre', options: movieGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(movieGenres)
                 },
                 {
                     type: settings.moviesCategoryName,
                     id: 'xtremio_movies_new',
                     name: 'New',
-                    extra: [
-                        { name: 'genre', options: movieGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(movieGenres)
                 },
                 {
                     type: settings.moviesCategoryName,
                     id: 'xtremio_movies_featured',
                     name: 'Featured',
-                    extra: [
-                        { name: 'genre', options: movieGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(movieGenres)
                 },
                 {
                     type: settings.seriesCategoryName,
                     id: 'xtremio_series_popular',
                     name: 'Popular',
-                    extra: [
-                        { name: 'genre', options: seriesGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(seriesGenres)
                 },
                 {
                     type: settings.seriesCategoryName,
                     id: 'xtremio_series_new',
                     name: 'New',
-                    extra: [
-                        { name: 'genre', options: seriesGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(seriesGenres)
                 },
                 {
                     type: settings.seriesCategoryName,
                     id: 'xtremio_series_featured',
                     name: 'Featured',
-                    extra: [
-                        { name: 'genre', options: seriesGenres, isRequired: true },
-                        { name: 'skip' }
-                    ]
+                    extra: genreExtra(seriesGenres)
                 }
             );
 
@@ -310,6 +403,140 @@ function normalizeUrl(url) {
     return url;
 }
 
+const ALLOW_PRIVATE_NETWORKS = process.env.ALLOW_PRIVATE_NETWORKS === 'true';
+const DNS_LOOKUP_TIMEOUT_MS = Math.max(500, Number(process.env.DNS_TIMEOUT_MS) || 5000);
+
+const IPV4_PRIVATE_CIDRS = [
+    ['0.0.0.0', 8],
+    ['10.0.0.0', 8],
+    ['100.64.0.0', 10],
+    ['127.0.0.0', 8],
+    ['169.254.0.0', 16],
+    ['172.16.0.0', 12],
+    ['192.0.0.0', 24],
+    ['192.168.0.0', 16],
+    ['198.18.0.0', 15],
+    ['224.0.0.0', 3]
+].map(([address, bits]) => {
+    const network = address.split('.').reduce((acc, part) => ((acc << 8) + Number(part)) >>> 0, 0);
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return { network, mask };
+});
+
+function ipv4ToLong(ip) {
+    return ip.split('.').reduce((acc, part) => ((acc << 8) + Number(part)) >>> 0, 0);
+}
+
+function ipv6ToBytes(input) {
+    const ip = String(input || '').split('%')[0];
+    if (net.isIP(ip) !== 6) return null;
+
+    const halves = ip.split('::');
+    const toGroups = (part) => {
+        if (!part) return [];
+        const groups = [];
+        for (const chunk of part.split(':')) {
+            if (chunk.includes('.')) {
+                const quad = chunk.split('.').map(Number);
+                groups.push((quad[0] << 8) | quad[1], (quad[2] << 8) | quad[3]);
+            } else {
+                groups.push(parseInt(chunk, 16));
+            }
+        }
+        return groups;
+    };
+
+    const head = toGroups(halves[0]);
+    const tail = halves.length === 2 ? toGroups(halves[1]) : [];
+    const groups = halves.length === 2
+        ? [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail]
+        : head;
+    if (groups.length !== 8) return null;
+
+    const bytes = Buffer.alloc(16);
+    groups.forEach((group, i) => bytes.writeUInt16BE(group & 0xffff, i * 2));
+    return bytes;
+}
+
+function ipv6MatchesPrefix(bytes, prefix, bits) {
+    const whole = bits >> 3;
+    for (let i = 0; i < whole; i++) {
+        if (bytes[i] !== prefix[i]) return false;
+    }
+    const spare = bits & 7;
+    if (spare === 0) return true;
+    const mask = (0xff << (8 - spare)) & 0xff;
+    return (bytes[whole] & mask) === (prefix[whole] & mask);
+}
+
+const IPV6_PRIVATE_PREFIXES = [
+    ['::', 96],
+    ['64:ff9b:1::', 48],
+    ['2001::', 32],
+    ['fc00::', 7],
+    ['fe80::', 10],
+    ['fec0::', 10],
+    ['ff00::', 8]
+].map(([prefix, bits]) => ({ bytes: ipv6ToBytes(prefix), bits }));
+
+const IPV6_EMBEDDED_IPV4 = [
+    ['::ffff:0:0', 96, 12],
+    ['::ffff:0:0:0', 96, 12],
+    ['64:ff9b::', 96, 12],
+    ['2002::', 16, 2]
+].map(([prefix, bits, offset]) => ({ prefix, bytes: ipv6ToBytes(prefix), bits, offset }));
+
+function isPrivateIp(ip) {
+    if (net.isIP(ip) === 4) {
+        const n = ipv4ToLong(ip);
+        return IPV4_PRIVATE_CIDRS.some(({ network, mask }) => ((n & mask) >>> 0) === network);
+    }
+
+    const bytes = ipv6ToBytes(ip);
+    if (!bytes) return true;
+
+    for (const { bytes: prefix, bits, offset } of IPV6_EMBEDDED_IPV4) {
+        if (ipv6MatchesPrefix(bytes, prefix, bits)) {
+            return isPrivateIp(Array.from(bytes.subarray(offset, offset + 4)).join('.'));
+        }
+    }
+    return IPV6_PRIVATE_PREFIXES.some(({ bytes: prefix, bits }) => ipv6MatchesPrefix(bytes, prefix, bits));
+}
+
+async function assertSafeOutboundUrl(url) {
+    if (ALLOW_PRIVATE_NETWORKS) return;
+
+    let parsed;
+    try {
+        parsed = new URL(url);
+    } catch {
+        throw new Error('Invalid URL');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only http and https URLs are allowed');
+    }
+
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (net.isIP(host)) {
+        if (isPrivateIp(host)) throw new Error('Refusing to connect to a private address');
+        return;
+    }
+
+    let addresses;
+    try {
+        addresses = await Promise.race([
+            dns.lookup(host, { all: true, verbatim: true }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('DNS lookup timed out')), DNS_LOOKUP_TIMEOUT_MS))
+        ]);
+    } catch {
+        throw new Error(`Cannot resolve ${host}`);
+    }
+    if (!addresses.length) throw new Error(`Cannot resolve ${host}`);
+    if (addresses.some(a => isPrivateIp(a.address))) {
+        throw new Error('Refusing to connect to a private address');
+    }
+}
+
 // Per Stremio SDK: notWebReady must be true when the URL is http:// or
 // the file is not an MP4 container. Without this, the player may stop
 // after a short period (e.g. ~1 min) and Stremio treats it as "ended",
@@ -323,6 +550,7 @@ function isNotWebReady(url, ext) {
 async function xtremioGet(cfg, action, extraParams = '', { timeoutMs = 15000 } = {}) {
     const base = normalizeUrl(cfg.serverUrl);
     const url = `${base}/player_api.php?username=${encodeURIComponent(cfg.username)}&password=${encodeURIComponent(cfg.password)}&action=${action}${extraParams}`;
+    await assertSafeOutboundUrl(url);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -351,6 +579,36 @@ function splitList(value) {
     if (!value) return [];
     if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean);
     return String(value).split(',').map(v => v.trim()).filter(Boolean);
+}
+
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+function youtubeTrailers(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return undefined;
+    let id = raw;
+    if (raw.includes('/')) {
+        id = '';
+        for (const candidate of [raw, `https://${raw}`]) {
+            try {
+                const url = new URL(candidate);
+                id = url.searchParams.get('v') || url.pathname.split('/').filter(Boolean).pop() || '';
+                break;
+            } catch {}
+        }
+    }
+    return YOUTUBE_ID_RE.test(id) ? [{ source: id, type: 'Trailer' }] : undefined;
+}
+
+function titleOf(value) {
+    if (typeof value === 'string') return value;
+    return typeof value === 'number' && Number.isFinite(value) ? String(value) : '';
+}
+
+function ratingOf(value) {
+    if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? String(n) : undefined;
 }
 
 // `backdrop_path` can be an array of URLs or a single URL string.
@@ -384,6 +642,8 @@ const TTL = Object.freeze({
     movieInfo: 6 * 60 * 60 * 1000
 });
 
+const SERIES_INFO_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+
 const STALE = Object.freeze({
     categories: 24 * 60 * 60 * 1000,
     catalog: 2 * 60 * 60 * 1000,
@@ -399,11 +659,12 @@ function accountCacheKey(cfg) {
 }
 
 class AsyncCache {
-    constructor(ttl, stale, maxEntries = Infinity, shouldCache = () => true) {
+    constructor(ttl, stale, maxEntries = Infinity, shouldCache = () => true, ttlFor = null) {
         this.ttl = ttl;
         this.stale = stale;
         this.maxEntries = maxEntries;
         this.shouldCache = shouldCache;
+        this.ttlFor = ttlFor;
         this.map = new Map();
         this.inflight = new Map();
     }
@@ -431,7 +692,7 @@ class AsyncCache {
         if (entry) {
             entry.loader = loader;
             const age = now - entry.ts;
-            if (age < this.ttl) return entry.data;
+            if (age < (entry.ttl ?? this.ttl)) return entry.data;
 
             // Stale-while-revalidate: never make the user wait for a normal
             // refresh. Only one refresh is allowed for each cache key.
@@ -453,8 +714,11 @@ class AsyncCache {
             .then(data => {
                 if (!this.shouldCache(data)) return data;
 
+                const entry = { data, ts: Date.now(), loader };
+                if (this.ttlFor) entry.ttl = Math.min(this.ttl, this.ttlFor(data));
+
                 this.map.delete(key);
-                this.map.set(key, { data, ts: Date.now(), loader });
+                this.map.set(key, entry);
 
                 while (this.map.size > this.maxEntries) {
                     this.map.delete(this.map.keys().next().value);
@@ -541,16 +805,17 @@ const vodStreamsCache = new AsyncCache(TTL.catalog, FULL_LIST_STALE_MS, MAX_ACCO
 const seriesStreamsCache = new AsyncCache(TTL.catalog, FULL_LIST_STALE_MS, MAX_ACCOUNTS, hasListItems);
 
 // Category-specific caches are the main RAM optimization for large providers.
-const liveCategoryCache = new AsyncCache(TTL.catalog, STALE.catalog, MAX_ACCOUNTS * 64);
-const vodCategoryCache = new AsyncCache(TTL.catalog, STALE.catalog, MAX_ACCOUNTS * 256);
-const seriesCategoryCache = new AsyncCache(TTL.catalog, STALE.catalog, MAX_ACCOUNTS * 256);
+const liveCategoryCache = new AsyncCache(TTL.catalog, STALE.catalog, MAX_ACCOUNTS * 64, hasListItems);
+const vodCategoryCache = new AsyncCache(TTL.catalog, STALE.catalog, MAX_ACCOUNTS * 256, hasListItems);
+const seriesCategoryCache = new AsyncCache(TTL.catalog, STALE.catalog, MAX_ACCOUNTS * 256, hasListItems);
 const streamListSemaphore = new Semaphore(LIST_CONCURRENCY);
 
 const seriesInfoCache = new AsyncCache(
     TTL.seriesInfo,
     STALE.seriesInfo,
     MAX_METADATA,
-    isUsableSeriesInfo
+    isUsableSeriesInfo,
+    info => (hasSeriesEpisodes(info) ? TTL.seriesInfo : SERIES_INFO_NEGATIVE_TTL_MS)
 );
 const movieInfoCache = new AsyncCache(
     TTL.movieInfo,
@@ -685,22 +950,29 @@ function filterCategoryItems(items, categoryId, categoryName) {
 
 const sortedCatalogCache = new WeakMap();
 const MAX_SORT_CACHE_ITEMS = 5000;
+const FEATURED_PERIOD_MS = 7 * 86400000;
+
+function featuredEpoch(now) {
+    return Math.floor(now / FEATURED_PERIOD_MS);
+}
 
 function sortCatalogItems(items, sort, idField) {
     if (!sort) return items;
 
-    const daySeed = sort === 'featured' ? Math.floor(Date.now() / 86400000) : 0;
-    const cacheKey = `${sort}:${daySeed}`;
+    const periodSeed = sort === 'featured' ? featuredEpoch(Date.now()) : 0;
+    const cacheKey = `${sort}:${periodSeed}`;
     const cached = sortedCatalogCache.get(items);
     if (cached?.key === cacheKey) return cached.items;
 
-    const sorted = [...items].sort((a, b) => {
-        if (sort === 'new') return b.added - a.added;
-        if (sort === 'popular') return b.rating - a.rating;
+    const byId = (a, b) => (Number.parseInt(a[idField], 10) || 0) - (Number.parseInt(b[idField], 10) || 0);
 
-        const ha = ((Number.parseInt(a[idField], 10) || 0) * 2654435761 + daySeed) & 0x7fffffff;
-        const hb = ((Number.parseInt(b[idField], 10) || 0) * 2654435761 + daySeed) & 0x7fffffff;
-        return ha - hb;
+    const sorted = [...items].sort((a, b) => {
+        if (sort === 'new') return (b.added - a.added) || byId(a, b);
+        if (sort === 'popular') return (b.rating - a.rating) || byId(a, b);
+
+        const dayKey = Math.imul(periodSeed, 0x9e3779b1);
+        const hash = item => (Math.imul((Number.parseInt(item[idField], 10) || 0) ^ dayKey, 2654435761) & 0x7fffffff);
+        return (hash(a) - hash(b)) || byId(a, b);
     });
 
     // Keep one derived order per category. Large categories are deliberately
@@ -937,6 +1209,13 @@ function isUsableSeriesInfo(info) {
     return Boolean(hasInfo || hasEpisodes);
 }
 
+function hasSeriesEpisodes(info) {
+    if (!info || typeof info !== 'object') return false;
+    const eps = info.episodes;
+    if (!eps || typeof eps !== 'object') return false;
+    return Object.values(eps).some(list => Array.isArray(list) && list.length > 0);
+}
+
 function isUsableMovieInfo(info) {
     if (!info || typeof info !== 'object') return false;
     const movie = info.info && typeof info.info === 'object' ? info.info : info;
@@ -966,7 +1245,7 @@ async function getSeriesInfo(cfg, seriesId) {
                     { timeoutMs: 8000 }
                 );
 
-                if (isUsableSeriesInfo(info)) return info;
+                if (hasSeriesEpisodes(info)) return info;
                 lastInfo = info;
             } catch (e) {
                 lastError = e;
@@ -984,8 +1263,34 @@ async function getSeriesInfo(cfg, seriesId) {
 
 async function getMovieInfo(cfg, movieId) {
     const key = `${accountCacheKey(cfg)}\n${movieId}`;
-    return movieInfoCache.get(key, () =>
-        xtremioGet(cfg, 'get_vod_info', `&vod_id=${encodeURIComponent(movieId)}`));
+
+    return movieInfoCache.get(key, async () => {
+        let lastInfo = null;
+        let lastError = null;
+
+        for (let attempt = 1; attempt <= SERIES_INFO_MAX_ATTEMPTS; attempt++) {
+            try {
+                const info = await xtremioGet(
+                    cfg,
+                    'get_vod_info',
+                    `&vod_id=${encodeURIComponent(movieId)}`,
+                    { timeoutMs: 8000 }
+                );
+
+                if (isUsableMovieInfo(info)) return info;
+                lastInfo = info;
+            } catch (e) {
+                lastError = e;
+            }
+
+            if (attempt < SERIES_INFO_MAX_ATTEMPTS) {
+                await new Promise(r => setTimeout(r, SERIES_INFO_BACKOFF_MS * attempt));
+            }
+        }
+
+        if (lastInfo !== null) return lastInfo;
+        throw lastError || new Error(`get_vod_info failed for movie ${movieId}`);
+    });
 }
 
 async function validateXtremioCredentials(serverUrl, username, password) {
@@ -997,6 +1302,7 @@ async function validateXtremioCredentials(serverUrl, username, password) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15000);
         try {
+            await assertSafeOutboundUrl(url + path);
             const res = await fetch(url + path, { signal: controller.signal, redirect: 'follow' });
             const json = await res.json();
 
@@ -1291,7 +1597,40 @@ function renderConfigPage({ serverUrl = '', username = '', password = '', status
     </body></html>`;
 }
 
+const CONFIGURE_RATE_LIMIT = Math.max(1, Number(process.env.CONFIGURE_RATE_LIMIT) || 10);
+const CONFIGURE_RATE_WINDOW_MS = Math.max(1000, Number(process.env.CONFIGURE_RATE_WINDOW_MS) || 60000);
+const TRUST_FORWARDED = process.env.TRUST_PROXY === 'true' || Boolean(process.env.VERCEL);
+const configureAttempts = new Map();
+
+function clientAddress(req) {
+    if (TRUST_FORWARDED) {
+        const entries = String(req.headers['x-forwarded-for'] || '')
+            .split(',').map(v => v.trim()).filter(Boolean);
+        if (entries.length) return entries[entries.length - 1];
+    }
+    return req.socket?.remoteAddress || 'unknown';
+}
+
+function configureRateLimited(req) {
+    const now = Date.now();
+    if (configureAttempts.size > 1000) {
+        for (const [key, entry] of configureAttempts) {
+            if (now - entry.start >= CONFIGURE_RATE_WINDOW_MS) configureAttempts.delete(key);
+        }
+    }
+
+    const key = clientAddress(req);
+    const entry = configureAttempts.get(key);
+    if (!entry || now - entry.start >= CONFIGURE_RATE_WINDOW_MS) {
+        configureAttempts.set(key, { start: now, count: 1 });
+        return false;
+    }
+    entry.count++;
+    return entry.count > CONFIGURE_RATE_LIMIT;
+}
+
 app.get('/configure', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const existing = decodeConfig(req.query.config) || {};
     const serverUrl = req.query.serverUrl || existing.serverUrl || '';
     const username = req.query.username || existing.username || '';
@@ -1310,6 +1649,10 @@ app.get('/configure', async (req, res) => {
 });
 
 app.post('/configure', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (configureRateLimited(req)) {
+        return res.status(429).send('Too many attempts. Please wait a minute and try again.');
+    }
     const rawServerUrl = (req.body.serverUrl || '').trim().replace(/\/+$/, '');
     const username = req.body.username || '';
     const password = req.body.password || '';
@@ -1346,6 +1689,7 @@ app.post('/configure', async (req, res) => {
 });
 
 app.get('/:config/configure', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const cfg = decodeConfig(req.params.config);
     if (!cfg) return res.redirect('/configure');
     const categories = await loadSelectableCategories(cfg);
@@ -1360,6 +1704,10 @@ app.get('/:config/configure', async (req, res) => {
 });
 
 app.post('/:config/configure', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (configureRateLimited(req)) {
+        return res.status(429).send('Too many attempts. Please wait a minute and try again.');
+    }
     const existing = decodeConfig(req.params.config) || {};
     const settings = settingsFromForm(req.body, getSettings(existing));
     const rawServerUrl = (req.body.serverUrl || '').trim().replace(/\/+$/, '');
@@ -1395,9 +1743,13 @@ app.post('/:config/configure', async (req, res) => {
 });
 
 app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.json'], async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const cfg = decodeConfig(req.params.config);
     if (!cfg) return res.json({ metas: [] });
     const settings = getSettings(cfg);
+    const sendMetas = (metas) => metas.length
+        ? res.json({ metas, ...withCacheHints(res, 300, 600) })
+        : res.json({ metas });
 
     const { id } = req.params;
     const extra = parseExtra(req.params.extra);
@@ -1432,7 +1784,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                 posterShape: 'square'
             }));
 
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         if (id.startsWith('xtremio_movies_')) {
@@ -1464,7 +1816,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                 posterShape: 'poster'
             }));
 
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         if (id.startsWith('xtremio_series_')) {
@@ -1496,7 +1848,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                 posterShape: 'poster'
             }));
 
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         // User-picked category catalogs (one catalog per selected category)
@@ -1545,7 +1897,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                         posterShape: 'poster'
                     }
             ));
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         // Global search catalogs - fetch all streams once, filter in memory
@@ -1560,7 +1912,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                 poster: s.stream_icon || undefined,
                 posterShape: 'square'
             }));
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         if (id === 'xtremio_search_movies' && extra.search) {
@@ -1574,7 +1926,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                 poster: s.stream_icon || undefined,
                 posterShape: 'poster'
             }));
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         if (id === 'xtremio_search_series' && extra.search) {
@@ -1588,7 +1940,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
                 poster: s.cover || undefined,
                 posterShape: 'poster'
             }));
-            return res.json({ metas, cacheMaxAge: 300, staleRevalidate: 600 });
+            return sendMetas(metas);
         }
 
         res.json({ metas: [] });
@@ -1599,6 +1951,7 @@ app.get(['/:config/catalog/:type/:id.json', '/:config/catalog/:type/:id/:extra.j
 });
 
 app.get('/:config/meta/:type/:id.json', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const cfg = decodeConfig(req.params.config);
     if (!cfg) return res.json({ meta: null });
     const settings = getSettings(cfg);
@@ -1614,13 +1967,13 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
             const meta = {
                 id: `xtremio_live_${s.stream_id}`,
                 type: settings.liveCategoryName,
-                name: s.name,
+                name: titleOf(s.name) || undefined,
                 poster: s.stream_icon || undefined,
                 posterShape: 'square',
                 genres: s.category_name ? [s.category_name] : [],
-                description: s.name || undefined
+                description: titleOf(s.name) || undefined
             };
-            return res.json({ meta, cacheMaxAge: 300 });
+            return res.json({ meta, ...withCacheHints(res, 300) });
         }
 
         if (id.startsWith('xtremio_movie_')) {
@@ -1633,7 +1986,7 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
             const meta = {
                 id: `xtremio_movie_${streamId}`,
                 type: settings.moviesCategoryName,
-                name: movie.name || movie.o_name || 'Unknown',
+                name: titleOf(movie.name || movie.o_name) || 'Unknown',
                 poster: movie.cover_big || movie.movie_image || undefined,
                 posterShape: 'poster',
                 background: backdrop,
@@ -1641,14 +1994,14 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
                 releaseInfo: movie.releasedate ? String(movie.releasedate) : undefined,
                 genres: splitList(movie.genre),
                 runtime: movie.duration ? String(movie.duration) + ' min' : (movie.episode_run_time ? String(movie.episode_run_time) + ' min' : undefined),
-                director: movie.director || undefined,
+                director: splitList(movie.director),
                 cast,
-                imdbRating: movie.rating ? String(movie.rating) : undefined,
+                imdbRating: ratingOf(movie.rating),
                 year: parseYear(movie.releasedate),
                 country: movie.country || undefined,
-                trailer: movie.youtube_trailer || undefined
+                trailers: youtubeTrailers(movie.youtube_trailer)
             };
-            return res.json({ meta, cacheMaxAge: 21600, staleRevalidate: 43200 });
+            return res.json({ meta, ...withCacheHints(res, 21600, 43200) });
         }
 
         if (id.startsWith('xtremio_series_')) {
@@ -1666,12 +2019,13 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
             const episodes = info?.episodes ?? {};
             for (const [seasonNum, eps] of Object.entries(episodes)) {
                 if (!Array.isArray(eps)) continue;
-                for (const ep of eps) {
+                for (const [index, ep] of eps.entries()) {
+                    const episodeNum = parseInt(ep.episode_num, 10) || index + 1;
                     videos.push({
                         id: `xtremio_episode_${seriesId}:${seasonNum}:${ep.id}`,
-                        title: ep.title || `Episode ${ep.episode_num}`,
+                        title: titleOf(ep.title) || `Episode ${episodeNum}`,
                         season: parseInt(seasonNum),
-                        episode: parseInt(ep.episode_num) || 1,
+                        episode: episodeNum,
                         released: toIsoDate(ep.info?.releasedate) || '1970-01-01T00:00:00.000Z',
                         overview: ep.info?.plot || undefined,
                         thumbnail: ep.info?.movie_image || undefined
@@ -1691,7 +2045,7 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
             const meta = {
                 id: `xtremio_series_${seriesId}`,
                 type: 'series',
-                name: series.name || 'Unknown',
+                name: titleOf(series.name) || 'Unknown',
                 poster: series.cover || undefined,
                 posterShape: 'poster',
                 background: backdrop,
@@ -1699,13 +2053,13 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
                 releaseInfo: series.releaseDate ? String(series.releaseDate) : undefined,
                 genres: splitList(series.genre),
                 runtime: series.episode_run_time ? String(series.episode_run_time) + ' min' : undefined,
-                director: series.director || undefined,
+                director: splitList(series.director),
                 cast,
-                imdbRating: series.rating ? String(series.rating) : undefined,
+                imdbRating: ratingOf(series.rating),
                 year: parseYear(series.releaseDate),
                 videos
             };
-            return res.json({ meta, cacheMaxAge: 600, staleRevalidate: 1200 });
+            return res.json({ meta, ...withCacheHints(res, 600, 1200) });
         }
 
         res.json({ meta: null });
@@ -1716,6 +2070,7 @@ app.get('/:config/meta/:type/:id.json', async (req, res) => {
 });
 
 app.get('/:config/stream/:type/:id.json', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const cfg = decodeConfig(req.params.config);
     if (!cfg) return res.json({ streams: [] });
     const { id, type } = req.params;
@@ -1753,7 +2108,7 @@ app.get('/:config/stream/:type/:id.json', async (req, res) => {
                         behaviorHints: { notWebReady: isNotWebReady(hlsUrl, 'm3u8') }
                     }
                 ],
-                cacheMaxAge: 3600
+                ...withCacheHints(res, 3600)
             });
         }
 
@@ -1847,6 +2202,7 @@ function streamNodeHost(url) {
 }
 
 async function fetchWithTimeout(url, { timeoutMs = 8000, headers = {}, redirect = 'follow' } = {}) {
+    await assertSafeOutboundUrl(url);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {

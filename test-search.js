@@ -10,6 +10,7 @@ const APP_PORT = 3211;
 const NODE_PORT = 3997; // second server standing in for the provider's stream "nodes"
 process.env.PORT = String(APP_PORT);
 process.env.HOST = '127.0.0.1';
+process.env.ALLOW_PRIVATE_NETWORKS = 'true';
 
 // ---------------------------------------------------------------------------
 // Mock Xtream provider data

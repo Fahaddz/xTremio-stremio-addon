@@ -49,7 +49,9 @@ The root `index.js` is supported by Vercel's zero-configuration Express runtime.
 `vercel.json` allows catalog requests up to five minutes, which is useful for
 large provider lists. Vercel instances and in-memory caches are ephemeral, so
 the background refresh timers are best-effort there. Use an external scheduler
-and persistent cache if guaranteed periodic refresh is required.
+and persistent cache if guaranteed periodic refresh is required. Set
+`CONFIG_SECRET` in the project's environment variables so install links are
+encrypted and survive redeploys.
 Movie, episode, and Live TV playback go through the addon's resolve endpoint,
 which verifies the provider's stream server before the player opens it (see
 Playback below). The addon never relays or stores media bytes. Any legacy
@@ -70,6 +72,34 @@ compatibility and does not proxy bytes.
 | `UPSTREAM_BACKGROUND_REFRESH_MS` | `7200000` | Refresh interval for used full snapshots |
 | `UPSTREAM_CATEGORY_REFRESH_MS` | `21600000` | Refresh interval for used category snapshots |
 | `UPSTREAM_SERIES_INFO_REFRESH_MS` | `21600000` | Refresh interval for cached series metadata |
+
+## Security and configuration
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `CONFIG_SECRET` | *(unset)* | Encrypts install links. Set it to a random string of at least 32 bytes and keep it stable; without it links stay readable base64. Changing it breaks existing links unless the old value is in `CONFIG_SECRET_PREVIOUS`. |
+| `CONFIG_SECRET_PREVIOUS` | *(unset)* | The previous secret, so old install links keep working while new ones are sealed under `CONFIG_SECRET`. |
+| `ALLOW_PRIVATE_NETWORKS` | `false` | Set to `true` to allow LAN/loopback Xtream servers. Off by default: outbound calls to private addresses (including cloud metadata) are refused. |
+| `CONFIGURE_RATE_LIMIT` | `10` | Maximum `POST /configure` attempts per client per window. |
+| `CONFIGURE_RATE_WINDOW_MS` | `60000` | Length of that window. |
+| `TRUST_PROXY` | `false` | Set to `true` behind a reverse proxy so rate limiting reads the forwarded client address. Vercel is detected automatically. |
+| `DNS_TIMEOUT_MS` | `5000` | Deadline for resolving a provider host before it is refused. |
+
+Generate a secret once and store it with your host's environment variables:
+
+```bash
+openssl rand -hex 32
+```
+
+With `CONFIG_SECRET` set, new install links are encrypted (AES-256-GCM, scrypt-derived key) and
+the provider password is not recoverable from the link. Install links created before are still
+accepted, so nothing needs reinstalling.
+
+No database or persistent storage is involved, so this works on Vercel's free Hobby plan:
+`CONFIG_SECRET` is just a project environment variable (Project → Settings → Environment
+Variables). The keys are derived from it at runtime, so encrypted install links keep working
+across redeploys and cold starts as long as the value stays the same. Losing or changing it
+makes existing encrypted links stop working unless the old value is in `CONFIG_SECRET_PREVIOUS`.
 
 ## Search behavior
 
